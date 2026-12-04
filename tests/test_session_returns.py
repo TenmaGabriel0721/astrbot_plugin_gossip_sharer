@@ -188,6 +188,7 @@ imports = [
     if isinstance(node, ast.Import)
     or (
         isinstance(node, ast.ImportFrom)
+        and node.level == 0
         and not (node.module or "").startswith(("astrbot", "PIL"))
     )
 ]

@@ -10,11 +10,18 @@ PLUGIN_PATH = Path(__file__).resolve().parents[1] / "main.py"
 REGISTRATION_SCRIPT = """
 import importlib.util
 import sys
+from pathlib import Path
 
 from astrbot.core.provider.register import llm_tools
 
-spec = importlib.util.spec_from_file_location("gossip_registration_under_test", sys.argv[1])
+plugin_path = Path(sys.argv[1])
+spec = importlib.util.spec_from_file_location(
+    "gossip_registration_under_test",
+    plugin_path,
+    submodule_search_locations=[str(plugin_path.parent)],
+)
 module = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = module
 spec.loader.exec_module(module)
 
 registered = {
@@ -39,6 +46,11 @@ groups = registered["get_available_groups"]
 assert groups.parameters["properties"] == {}, groups.parameters
 description = " ".join(groups.description.lower().split())
 assert "empty group whitelist allows all group destinations" in description, description
+
+members = registered["get_target_group_members"]
+assert "target_id" in members.parameters["properties"], members.parameters
+assert "target_id" not in members.parameters.get("required", []), members.parameters
+assert "keyword" in members.parameters["properties"], members.parameters
 """
 
 

@@ -28,7 +28,7 @@ from astrbot.api.message_components import (
 )
 from astrbot.api.platform import AstrBotMessage, Group, MessageMember, MessageType
 from astrbot.api.provider import LLMResponse, ProviderRequest
-from astrbot.api.star import Context, Star, register
+from astrbot.api.star import Context, Star, StarTools, register
 from astrbot.core.agent.message import TextPart
 from astrbot.core.platform.message_session import MessageSession
 from astrbot.core.utils.astrbot_path import (
@@ -37,7 +37,9 @@ from astrbot.core.utils.astrbot_path import (
 )
 from astrbot.core.utils.media_utils import file_uri_to_path, is_file_uri
 
-PLUGIN_VERSION = "2.0.4"
+from .official_contacts import OfficialContactStore
+
+PLUGIN_VERSION = "2.1.0"
 SYNTHETIC_EVENT_EXTRA = "gossip_sharer_synthetic_event"
 DELEGATED_TASK_EXTRA = "gossip_sharer_delegated_target_task"
 ATTACHMENT_REGISTRY_EXTRA = "gossip_sharer_attachment_registry"
@@ -140,8 +142,16 @@ class GossipSharer(Star):
         self._wake_signature_lock = asyncio.Lock()
         self._inflight_wake_signatures: set[str] = set()
         self._recent_wake_signatures: dict[str, float] = {}
-        # Merge saved AstrBot sessions with QQ Official targets seen at runtime.
+        # Persist observed QQ contacts independently of AstrBot conversations.
         self._official_sessions: dict[str, dict] = {}
+        self._official_group_members: dict[str, dict[str, dict]] = {}
+        self._official_contact_store = OfficialContactStore(
+            StarTools.get_data_dir("astrbot_plugin_gossip_sharer")
+            / "official_contacts.sqlite3"
+        )
+        self._official_contacts_loaded = False
+        self._official_contact_lock = asyncio.Lock()
+        self._official_history_synced: set[str] = set()
 
         if not self.sister_qq:
             logger.warning(
@@ -157,6 +167,10 @@ class GossipSharer(Star):
             f"唤醒图片/文件/合并记录: "
             f"{self.enable_wake_images}/{self.enable_wake_files}/{self.enable_wake_forwards}"
         )
+
+    async def initialize(self) -> None:
+        """Restore the plugin-owned QQ Official contact directory."""
+        await self._load_official_contacts()
 
     async def terminate(self):
         self._captured_forward_sources.clear()
@@ -3016,6 +3030,36 @@ class GossipSharer(Star):
 
         return "目标群成员列表：\n" + "\n".join(lines) + extra
 
+    async def _load_official_contacts(self) -> None:
+        """Load persisted groups, private contacts and per-group members once."""
+        async with self._official_contact_lock:
+            if self._official_contacts_loaded:
+                return
+            sessions, members = await self._official_contact_store.load()
+            self._official_sessions.update(sessions)
+            self._official_group_members.update(members)
+            self._official_contacts_loaded = True
+
+    @staticmethod
+    def _official_field(value, key: str, default=None):
+        """Read an official SDK field or the preserved raw dictionary.
+
+        Args:
+            value: SDK object or raw JSON object.
+            key: Field name.
+            default: Value returned when the field is absent.
+
+        Returns:
+            The field value, falling back to raw_data when SDK slots omit it.
+        """
+        if isinstance(value, dict):
+            return value.get(key, default)
+        result = getattr(value, key, None)
+        if result is not None:
+            return result
+        raw_data = getattr(value, "raw_data", None)
+        return raw_data.get(key, default) if isinstance(raw_data, dict) else default
+
     def _official_session(
         self, platform_id: str, target_type: str, target_id: str
     ) -> dict:
@@ -3040,7 +3084,10 @@ class GossipSharer(Star):
         Args:
             event: Source event identifying the exact QQ Official bot instance.
         """
+        await self._load_official_contacts()
         platform_id = event.get_platform_id()
+        if platform_id in self._official_history_synced:
+            return
         conv_mgr = getattr(self.context, "conversation_manager", None)
         if conv_mgr is None:
             return
@@ -3091,7 +3138,11 @@ class GossipSharer(Star):
             ):
                 continue
             target_id = session.session_id
+            member_id = ""
             if session.message_type == MessageType.GROUP_MESSAGE:
+                prefix, separator, _ = target_id.rpartition("_")
+                if separator and re.fullmatch(r"[0-9A-Fa-f]{32}", prefix):
+                    member_id = prefix
                 target_id = target_id.rsplit("_", 1)[-1]
             # Guild channels/DMs also use these message types, but numeric IDs
             # are not QQ group or C2C OpenIDs.
@@ -3106,8 +3157,30 @@ class GossipSharer(Star):
                 record.get("history_updated", 0.0),
                 float(conversation.updated_at or conversation.created_at or 0),
             )
+            if member_id:
+                group_session = self._build_session_id(
+                    "GroupMessage", target_id, platform_id
+                )
+                # Isolated UMO metadata identifies a member, but not their name.
+                self._official_group_members.setdefault(group_session, {}).setdefault(
+                    member_id,
+                    {"id": member_id, "nickname": "", "last_active": 0.0},
+                )
             umo_records[conversation.user_id] = record
 
+        await self._official_contact_store.save(
+            {
+                key: value
+                for key, value in self._official_sessions.items()
+                if value["platform"] == platform_id
+            },
+            {
+                key: value
+                for key, value in self._official_group_members.items()
+                if key.startswith(f"{platform_id}:GroupMessage:")
+            },
+        )
+        self._official_history_synced.add(platform_id)
         alias_getter = getattr(getattr(conv_mgr, "db", None), "get_umo_aliases", None)
         if not umo_records or not callable(alias_getter):
             return
@@ -3125,6 +3198,14 @@ class GossipSharer(Star):
                     str(alias.user_alias or "").strip()
                     or str(alias.auto_name or "").strip()
                 )
+        await self._official_contact_store.save(
+            {
+                self._build_session_id(
+                    record["type"], record["id"], platform_id
+                ): record
+                for record in umo_records.values()
+            }
+        )
 
     async def _ensure_official_group_name(self, client, record: dict) -> None:
         """Fill a group name via ``GET /v2/groups/{group_openid}/info`` once per run."""
@@ -3152,7 +3233,7 @@ class GossipSharer(Star):
     @staticmethod
     def _format_elapsed(timestamp: float) -> str:
         if not timestamp:
-            return "本次运行未收到消息"
+            return "尚未收到消息"
         seconds = int(time.time() - timestamp)
         if seconds < 60:
             return "刚刚活跃"
@@ -3180,7 +3261,7 @@ class GossipSharer(Star):
             return "QQ 官方机器人暂未发现已知群聊。" + policy_tip
 
         lines = [
-            "QQ 官方机器人可感知到的群（官方接口不提供群列表，以下为 AstrBot 历史会话、白名单群和本次运行中收到过消息的群；"
+            "QQ 官方机器人已知群列表（插件持久通讯录，历史会话及白名单补充；成员可用 get_target_group_members 查询；"
             "target_id 填 group_openid）：",
             policy_tip,
         ]
@@ -3192,6 +3273,14 @@ class GossipSharer(Star):
         records = records[:50]
         await asyncio.gather(
             *(self._ensure_official_group_name(event.bot, record) for record in records)
+        )
+        await self._official_contact_store.save(
+            {
+                self._build_session_id(
+                    "GroupMessage", record["id"], platform_id
+                ): record
+                for record in records
+            }
         )
         for record in records:
             status = (
@@ -3207,7 +3296,8 @@ class GossipSharer(Star):
                 else "已有历史会话"
             )
             lines.append(
-                f"- {record['name'] or '未知群名'} ({record['id']}){status}，{activity}"
+                f"- {record['name'] or '未知群名'} ({record['id']}){status}，{activity}，"
+                f"已知成员 {len(self._official_group_members.get(self._build_session_id('GroupMessage', record['id'], platform_id), {}))} 人"
             )
         if total > 50:
             lines.append(f"仅展示前 50 项，共 {total} 个群。")
@@ -3226,15 +3316,23 @@ class GossipSharer(Star):
             if record["platform"] == platform_id and record["type"] == "FriendMessage"
         ]
         if not records:
-            return "QQ 官方机器人未配置 official_sister_openid，也没有已保存的私聊会话或本次运行的私聊消息记录。"
+            return "QQ 官方机器人暂无已知好友／私聊对象，且未配置 official_sister_openid；收到真实私聊后会持久记录。"
 
         lines = [
-            "QQ 官方机器人可感知到的私聊对象（官方接口不提供好友列表，以下为 AstrBot 历史会话、默认私聊对象和本次运行中私聊过的用户；"
-            "target_id 填 user_openid）："
+            "QQ 官方机器人已知好友／私聊对象（插件持久通讯录，历史会话及默认私聊对象补充；"
+            "target_id 填 user_openid；群成员记录不代表可私聊）："
         ]
         records.sort(
             key=lambda item: max(item["last_active"], item.get("history_updated", 0.0)),
             reverse=True,
+        )
+        await self._official_contact_store.save(
+            {
+                self._build_session_id(
+                    "FriendMessage", record["id"], platform_id
+                ): record
+                for record in records[:50]
+            }
         )
         for record in records[:50]:
             if record["id"] == self.official_sister_openid:
@@ -4646,26 +4744,89 @@ class GossipSharer(Star):
     async def get_target_group_members(
         self,
         event: AstrMessageEvent,
-        target_id: str,
+        target_id: str = "",
         target_platform: str = None,
         keyword: str = "",
         limit: int = 50,
     ):
-        """
-        获取目标群聊成员列表，用于转发消息前确认应该 at 哪些目标会话成员。
+        """Find group members before contacting or mentioning someone there.
+
+        QQ Official uses the plugin's persistent observed-member directory.
+        To find a person across QQ Official groups, omit target_id and provide
+        keyword. Results include the destination group_openid and member_openid.
+        A group member_openid is for At in that group, not a private user_openid.
+        OneBot continues to query its group-member API and requires target_id.
 
         Args:
-            target_id (str): Target group ID. An empty group whitelist allows any
-                group; otherwise the target must be in the whitelist.
-            target_platform (str): 可选。平台 ID。默认使用配置值 default_platform。
-            keyword (str): 可选。按 QQ、群名片或昵称过滤成员。
-            limit (int): 可选。最多展示多少名成员，默认 50，最大 200。
+            target_id (str): QQ group ID or official group_openid. Optional for
+                official cross-group keyword search. A configured group whitelist
+                restricts queries to allowed destinations.
+            target_platform (str): Optional platform ID of the same adapter kind.
+            keyword (str): Optional QQ, member_openid, card or nickname filter.
+            limit (int): Maximum matching members to display, default 50, max 200.
+
+        Returns:
+            Matching members and their group, or an explanation if unavailable.
         """
         try:
             event = self._unwrap_message_event(event)
-            if self._event_kind(event) == "official":
-                return "QQ 官方机器人不提供群成员列表接口。"
             target_platform = self._effective_target_platform_id(event, target_platform)
+            if self._event_kind(event) == "official":
+                await self._sync_official_sessions(event)
+                target_id = str(target_id or "").strip()
+                keyword = str(keyword or "").strip().casefold()
+                limit = max(1, min(int(limit or 50), 200))
+                if target_id:
+                    error = self._validate_target(
+                        "GroupMessage", target_id, target_platform
+                    )
+                    if error:
+                        return error
+                elif not keyword:
+                    return "官机跨群找人时请填写 keyword（昵称或成员 OpenID），或填写 target_id 查询某个群。"
+                elif (
+                    self._platform_kind(self._get_platform_by_id(target_platform))
+                    != "official"
+                ):
+                    return "目标平台不可用，或不属于 QQ 官方机器人。"
+
+                matches = []
+                for group_session, members in self._official_group_members.items():
+                    platform_id, _, group_id = group_session.split(":", 2)
+                    if platform_id != target_platform or (
+                        target_id and group_id != target_id
+                    ):
+                        continue
+                    if self._validate_target("GroupMessage", group_id, target_platform):
+                        continue
+                    group = self._official_sessions.get(group_session, {})
+                    for member in members.values():
+                        if keyword and keyword not in (
+                            f"{member['id']} {member.get('nickname', '')}".casefold()
+                        ):
+                            continue
+                        matches.append((group_id, group.get("name", ""), member))
+                if not matches:
+                    return (
+                        "插件通讯录中暂无匹配的已知群成员。官机没有完整成员列表接口，"
+                        "仅记录收到过消息或真实提及的成员；可等待该成员发言后再查询。"
+                    )
+                matches.sort(
+                    key=lambda item: item[2].get("last_active", 0), reverse=True
+                )
+                lines = [
+                    "QQ 官方机器人已知群成员（插件持久通讯录，非完整实时名单；"
+                    "group_openid 用于群目标，member_openid 用于该群 At，不保证可私聊）："
+                ]
+                for group_id, group_name, member in matches[:limit]:
+                    lines.append(
+                        f"- {member.get('nickname') or '未知昵称'} "
+                        f"(member_openid={member['id']})，"
+                        f"群：{group_name or '未知群名'} (group_openid={group_id})"
+                    )
+                if len(matches) > limit:
+                    lines.append(f"仅展示前 {limit} 项，匹配 {len(matches)} 项。")
+                return "\n".join(lines)
             error = self._validate_target("GroupMessage", target_id, target_platform)
             if error:
                 return error
@@ -4786,6 +4947,9 @@ class GossipSharer(Star):
         get_qq_session_messages with that group/friend as target, then use
         reply_qq_session_task to send the selected originals directly here.
         Resolve uncertain destinations with get_available_groups/get_friend_list.
+        On QQ Official, find someone across known groups with
+        get_target_group_members(keyword=their_name), then use the returned
+        group_openid as target_id and its member_openid for At in that group.
         Never wake the current session or re-wake the result recipient to reply.
         A successful call only SUBMITS a task; it does not prove execution, receipt
         of information, or attachment delivery. Report actual tool results only.
@@ -4851,35 +5015,133 @@ class GossipSharer(Star):
 
     @filter.event_message_type(filter.EventMessageType.ALL, priority=60)
     async def record_official_sessions(self, event: AstrMessageEvent):
-        """Remember QQ Official groups and private chats seen at runtime."""
+        """Persist contacts observed in real QQ Official messages or interactions.
+
+        Args:
+            event: Incoming message event, excluding delegated synthetic events.
+        """
 
         if self._event_kind(event) != "official" or self._is_synthetic_event(event):
             return
         raw = event.message_obj.raw_message
-        group_openid = getattr(raw, "group_openid", None)
-        user_openid = getattr(getattr(raw, "author", None), "user_openid", None)
+        author = self._official_field(raw, "author", {})
+        raw_data = self._official_field(raw, "raw_data", {})
+        raw_author = self._official_field(raw_data, "author", {})
+        group_openid = self._official_field(raw, "group_openid")
+        user_openid = self._official_field(author, "user_openid")
+        if self._official_field(raw, "scene") == "c2c":
+            user_openid = self._official_field(raw, "user_openid")
         if group_openid:
             target_type, target_id = "GroupMessage", str(group_openid)
         elif user_openid:
             target_type, target_id = "FriendMessage", str(user_openid)
         else:
-            # 频道消息不在本插件范围内。
+            # Guild messages are outside the plugin's QQ group/C2C scope.
             return
 
+        await self._load_official_contacts()
         record = self._official_session(event.get_platform_id(), target_type, target_id)
-        record["last_active"] = time.time()
+        now = time.time()
+        record["last_active"] = now
+        sender_id = (
+            self._official_field(author, "member_openid")
+            or self._official_field(raw, "group_member_openid")
+            if target_type == "GroupMessage"
+            else target_id
+        )
+        sender_name = ""
+        for name in (
+            event.get_sender_name(),
+            self._official_field(author, "username"),
+            self._official_field(author, "nickname"),
+            self._official_field(raw_author, "username"),
+            self._official_field(raw_author, "nickname"),
+        ):
+            if name and str(name).strip() != str(sender_id):
+                sender_name = str(name).strip()
+                break
+        session_id = self._build_session_id(
+            target_type, target_id, event.get_platform_id()
+        )
+        changed_members = {}
         if target_type == "FriendMessage":
-            record["name"] = str(event.get_sender_name() or "") or record["name"]
-            return
-        group = event.message_obj.group
-        if not record["name"] and group and group.group_name:
-            record["name"] = group.group_name
+            record["name"] = sender_name or record["name"]
+        else:
+            group = event.message_obj.group
+            group_name = getattr(group, "group_name", "") or self._official_field(
+                raw, "group_name"
+            )
+            if group_name:
+                record["name"] = str(group_name)
+            members = self._official_group_members.setdefault(session_id, {})
+            # The adapter also parses At markup when the SDK omits mentions.
+            profiles = [
+                {"member_openid": str(component.qq), "username": component.name}
+                for component in event.get_messages()
+                if isinstance(component, At)
+            ]
+            if sender_id:
+                profiles.append(
+                    {
+                        "member_openid": str(sender_id),
+                        "username": sender_name,
+                        "last_active": now,
+                    }
+                )
+            mentions = self._official_field(raw, "mentions", [])
+            raw_mentions = self._official_field(raw_data, "mentions", [])
+            if isinstance(mentions, list):
+                profiles.extend(mentions)
+            if isinstance(raw_mentions, list):
+                profiles.extend(raw_mentions)
+            bot_ids = {str(event.get_self_id()), "qq_official"}
+            for profile in profiles:
+                if self._official_field(
+                    profile, "is_you", False
+                ) or self._official_field(profile, "bot", False):
+                    bot_ids.add(
+                        str(
+                            self._official_field(profile, "member_openid")
+                            or self._official_field(profile, "user_openid")
+                            or self._official_field(profile, "id")
+                            or ""
+                        )
+                    )
+            for profile in profiles:
+                member_id = str(
+                    self._official_field(profile, "member_openid")
+                    or self._official_field(profile, "user_openid")
+                    or self._official_field(profile, "id")
+                    or ""
+                ).strip()
+                if not member_id or member_id in bot_ids:
+                    continue
+                member = members.setdefault(
+                    member_id,
+                    {"id": member_id, "nickname": "", "last_active": 0.0},
+                )
+                name = self._official_field(
+                    profile, "username"
+                ) or self._official_field(profile, "nickname")
+                if name and str(name).strip() != member_id:
+                    member["nickname"] = str(name).strip()
+                member["last_active"] = max(
+                    member["last_active"],
+                    self._official_field(profile, "last_active", 0),
+                )
+                changed_members[member_id] = member
+        try:
+            await self._official_contact_store.save(
+                {session_id: record},
+                {session_id: changed_members} if changed_members else {},
+            )
+        except Exception as error:
+            logger.warning("Failed to persist QQ Official contacts: %s", error)
 
     @filter.on_llm_request()
     async def auto_share_logic(self, event: AstrMessageEvent, req: ProviderRequest):
         if self._event_kind(event) == "official" and req.func_tool:
-            # The official adapter has no group-member or message-history API.
-            req.func_tool.remove_tool("get_target_group_members")
+            # Members come from the plugin directory; raw history has no API.
             req.func_tool.remove_tool("get_qq_session_messages")
         if (
             self._get_delegated_task_payload(event).get("return_to_source")
