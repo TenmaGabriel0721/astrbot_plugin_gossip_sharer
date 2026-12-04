@@ -39,7 +39,7 @@ from astrbot.core.utils.media_utils import file_uri_to_path, is_file_uri
 
 from .official_contacts import OfficialContactStore
 
-PLUGIN_VERSION = "2.1.0"
+PLUGIN_VERSION = "2.1.1"
 SYNTHETIC_EVENT_EXTRA = "gossip_sharer_synthetic_event"
 DELEGATED_TASK_EXTRA = "gossip_sharer_delegated_target_task"
 ATTACHMENT_REGISTRY_EXTRA = "gossip_sharer_attachment_registry"
@@ -3841,27 +3841,14 @@ class GossipSharer(Star):
         file_refs: list[str] = None,
         forward_refs: list[str] = None,
     ) -> str:
-        """Send actual task results to the fixed original conversation.
-
-        Use this tool to return a delegated task's result, rather than waking its
-        requester again. In an ordinary conversation it sends to that current
-        conversation, so history attachments can be fetched and sent directly.
-        The recipient is fixed by the host; do not guess a group or friend ID.
-        Include actual attachment references when sending images or files. Text
-        descriptions do not send the attachments. Repeating the same selection
-        retries only attachments whose send calls have not succeeded.
+        """Return results to the fixed source; in ordinary chats, send here.
+        Attachments require real refs. Do not wake the recipient again.
 
         Args:
-            content (str): Optional result text, sent after the selected attachments.
-            image_refs (list[string]): Original image references from the attachment catalog or
-                get_qq_session_messages. Use image_N; never guess old temp paths.
-            file_refs (list[string]): File references or allowed local files. An image_N reference
-                is also accepted here to deliver the original image as a QQ file.
-            forward_refs (list[string]): Existing forward_N or message_N references to return
-                as an expandable OneBot merged record.
-
-        Returns:
-            Send-call results for the fixed destination, or an explicit failure.
+            content (str): Optional result text.
+            image_refs (list[string]): image_N refs; never guess old temp paths.
+            file_refs (list[string]): file_N or path/URL; image_N sends the original as a file.
+            forward_refs (list[string]): forward_N/message_N refs; OneBot only.
         """
 
         event = self._unwrap_message_event(event)
@@ -4265,30 +4252,16 @@ class GossipSharer(Star):
         limit: int = 20,
         before_message_id: str = "",
     ) -> str:
-        """Read real QQ messages and obtain original image and file references.
+        """Read OneBot history and original attachment refs for reply/wake.
 
-        Use this tool to recover an original attachment mentioned in conversation
-        history instead of reusing an expired media_image temporary path. Returned
-        image_N and file_N references can be passed to reply_qq_session_task or
-        wake_qq_session_task. The current session is used when no target is given.
-        Match the requested subject using message text, sender and time clues. If
-        it is older than the returned window, use the oldest returned message ID
-        as before_message_id to read further back. Never substitute an unrelated
-        recent picture just because the first page did not contain the original.
+        Defaults to this chat. Verify the requested original; paginate if needed.
 
         Args:
-            target_id(string): Optional QQ group or friend ID to read.
-            target_type(string): Optional GroupMessage or FriendMessage. Defaults
-                to the actual current session type; specify it when switching type.
-            target_platform(string): Optional platform ID. Defaults to the actual
-                current event platform, independently of default_platform.
-            limit(number): Number of real messages to return, clamped to 1..50.
-            before_message_id(string): Optional real message ID anchor. Reads that
-                exact message and earlier messages, never unrelated newer images.
-
-        Returns:
-            Real message IDs, senders, times, text and reusable attachment refs,
-            or an explicit explanation when the platform cannot read them.
+            target_id(string): Optional group/friend QQ.
+            target_type(string): GroupMessage/FriendMessage; default current type.
+            target_platform(string): Optional platform ID; default current instance.
+            limit(number): Message count, 1..50; default 20.
+            before_message_id(string): Optional anchor ID; includes it and earlier messages.
         """
         from datetime import datetime, timezone
 
@@ -4685,12 +4658,8 @@ class GossipSharer(Star):
 
     @filter.llm_tool("get_available_groups")
     async def get_groups(self, event: AstrMessageEvent):
-        """List known groups and whether cross-session actions are allowed.
-
+        """List known groups and allowed destinations.
         An empty group whitelist allows all group destinations.
-
-        Returns:
-            Known groups with the current group whitelist policy.
         """
         try:
             event = self._unwrap_message_event(event)
@@ -4720,9 +4689,7 @@ class GossipSharer(Star):
 
     @filter.llm_tool("get_friend_list")
     async def get_friend_list(self, event: AstrMessageEvent):
-        """
-        获取 Bot 当前可感知到的好友列表；若当前平台不支持，则返回降级说明。
-        """
+        """List friends and permitted private targets; QQ Official uses known chats."""
         try:
             event = self._unwrap_message_event(event)
             if self._event_kind(event) == "official":
@@ -4749,24 +4716,15 @@ class GossipSharer(Star):
         keyword: str = "",
         limit: int = 50,
     ):
-        """Find group members before contacting or mentioning someone there.
-
-        QQ Official uses the plugin's persistent observed-member directory.
-        To find a person across QQ Official groups, omit target_id and provide
-        keyword. Results include the destination group_openid and member_openid.
-        A group member_openid is for At in that group, not a private user_openid.
-        OneBot continues to query its group-member API and requires target_id.
+        """Find members for group At. QQ Official uses known members; omit
+        target_id and set keyword to search across groups. Results give
+        group_openid and member_openid (group At, not a private user_openid).
 
         Args:
-            target_id (str): QQ group ID or official group_openid. Optional for
-                official cross-group keyword search. A configured group whitelist
-                restricts queries to allowed destinations.
-            target_platform (str): Optional platform ID of the same adapter kind.
-            keyword (str): Optional QQ, member_openid, card or nickname filter.
-            limit (int): Maximum matching members to display, default 50, max 200.
-
-        Returns:
-            Matching members and their group, or an explanation if unavailable.
+            target_id (str): Group QQ/group_openid; required on OneBot.
+            target_platform (str): Optional platform ID; same adapter family.
+            keyword (str): Optional nickname, card or member ID filter.
+            limit (int): Max results, 1..200; default 50.
         """
         try:
             event = self._unwrap_message_event(event)
@@ -4916,72 +4874,20 @@ class GossipSharer(Star):
         forward_refs: list[str] = None,
         return_to_source: bool = False,
     ):
-        """
-        Coordinate across QQ sessions: send a message there, or ask the agent there
-        to read its context, investigate, recover original images/files, and return
-        the results to this conversation.
-
-        When this conversation lacks information but another session has the
-        relevant history, proactively delegate to that session. Do not wait for
-        the user to suggest waking it, and do not stop just because this private
-        conversation did not save an image from a group. The target agent can use
-        its own history and tools to gather information you do not currently have.
-
-        For information, original attachments, answers, or feedback requested back
-        here, set return_to_source=True. target_id is WHERE TO INVESTIGATE, while
-        the final recipient is the fixed original requesting conversation. Write
-        task with the subject, sender/time clues, and expected result format. The
-        target agent should verify the source, use get_qq_session_messages for real
-        original attachments, and reply_qq_session_task to send the result back.
-        Example: "Show me the nine-grid image from that group" means delegate to
-        that group with return_to_source=True and return the actual original image,
-        rather than posting it in the group or returning only its description.
-
-        For social sharing, inviting a response, or an action to be performed and
-        announced in the target session, leave return_to_source=False. Select
-        image_refs/file_refs/forward_refs only for actual attachments you already
-        have. In this mode they are sent there after the target's reply. In return
-        mode they are task input only, and the target explicitly selects outputs.
-
-        If you only need known original messages or attachments, you can also use
-        get_qq_session_messages with that group/friend as target, then use
-        reply_qq_session_task to send the selected originals directly here.
-        Resolve uncertain destinations with get_available_groups/get_friend_list.
-        On QQ Official, find someone across known groups with
-        get_target_group_members(keyword=their_name), then use the returned
-        group_openid as target_id and its member_openid for At in that group.
-        Never wake the current session or re-wake the result recipient to reply.
-        A successful call only SUBMITS a task; it does not prove execution, receipt
-        of information, or attachment delivery. Report actual tool results only.
-        Normal QQ Official shares also wait for the first target reply send;
-        failed sends return the actual QQ error. Return-mode tasks are queued
-        asynchronously and send their actual results through the fixed reply tool.
+        """Delegate work, retrieve originals or share in another QQ chat. For results, use
+        return_to_source=True and reply_qq_session_task. Never wake this chat or
+        the result recipient. Submission is not delivery. Attachments are task
+        inputs in return mode, sent to the target in share mode; unknown refs stay empty.
 
         Args:
-            target_id (str): Execution-session group/friend QQ, or official group/user
-                openid. An empty group whitelist allows all groups; a configured
-                whitelist restricts group destinations to its entries. Private ones
-                follow the configured private-target policy. This is not the reply
-                address.
-            task (str): Specific work for the target agent: what to find or do,
-                source clues, and whether to return text, original images, or files.
-            target_type (str): Execution type: GroupMessage or FriendMessage. Defaults
-                to GroupMessage; explicitly use FriendMessage for a private target.
-            target_platform (str): Optional platform instance of the same QQ adapter
-                family. Defaults to the current instance or a same-family override.
-            image_refs (list[string]): Optional known image_N refs, allowed paths,
-                URLs or base64. Old media_image paths require an exact current match.
-                Leave empty when the target agent must find its own original images.
-            file_refs (list[string]): Optional known file_N refs, allowed paths or
-                URLs. image_N is also accepted to send the original image as a file.
-            forward_refs (list[string]): Optional forward_N/message_N refs for a
-                native merged card. Available on OneBot, not QQ Official.
-            return_to_source (bool): True to investigate there and return the actual
-                result to the FIRST requesting session, inherited across delegation.
-                False to speak/act/send selected content in the execution session.
-
-        Returns:
-            Task submission status and fixed reply route, or an explicit failure.
+            target_id (str): Execution group/friend QQ or official group/user openid.
+            task (str): Work to do, source clues and expected output.
+            target_type (str): GroupMessage (default) or FriendMessage.
+            target_platform (str): Optional platform ID; same adapter family.
+            image_refs (list[string]): Known image_N refs or allowed path/URL/base64.
+            file_refs (list[string]): file_N or path/URL; image_N sends the original as a file.
+            forward_refs (list[string]): forward_N/message_N refs; OneBot only.
+            return_to_source (bool): True: return to original source; False: act/share in target.
         """
         try:
             result = await self._safe_wake_qq_session_task(
